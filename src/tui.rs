@@ -1,8 +1,17 @@
 use crate::{
-    commands::{SlashCommand, help_text, parse_slash},
+    commands::{
+        CommandInfo, SlashCommand, command_info, command_suggestions, help_text, parse_slash,
+    },
     config::Config,
     policy::{ApprovalScope, CommandPolicy, Decision, SessionApprovals},
-    provider::{ProviderClient, StreamEvent, build_context, extract_bash_requests},
+    provider::{
+        ProviderClient, StreamEvent, bash_command_from_tool_call, build_context,
+        extract_bash_requests,
+    },
+    read_tool::{
+        ReadMemory, ReadRequest, read_context_text, read_display_text, read_request_from_tool_call,
+        run_read,
+    },
     session::{MessageKind, SessionStore, StoredMessage},
     shell::{CommandOutput, ShellRunner},
 };
@@ -23,8 +32,9 @@ use ratatui::{
 };
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::PathBuf,
+    process::Command as ProcessCommand,
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -48,6 +58,12 @@ enum AppEvent {
     ShellDone(String, anyhow::Result<CommandOutput>),
 }
 
+struct InputDisplay {
+    lines: Vec<String>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
 #[derive(Debug, Clone)]
 struct UiMessage {
     role: String,
@@ -61,6 +77,12 @@ struct ModelChoice {
     provider: String,
     model: String,
     label: String,
+}
+
+#[derive(Debug, Clone)]
+enum PendingTool {
+    Bash(String),
+    Read(ReadRequest),
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +113,7 @@ struct App {
     config: Config,
     config_path: Option<PathBuf>,
     store: SessionStore,
-    session_id: String,
+    session_id: Option<String>,
     provider: String,
     model: String,
     policy: CommandPolicy,
@@ -100,6 +122,8 @@ struct App {
     cwd: PathBuf,
     messages: Vec<UiMessage>,
     input: String,
+    cursor: usize,
+    completion_selected: usize,
     status: String,
     mode: Mode,
     scroll: u16,
@@ -108,7 +132,8 @@ struct App {
     assistant_message_index: Option<usize>,
     thinking_message_index: Option<usize>,
     btw_buffer: String,
-    pending_commands: Vec<String>,
+    pending_tools: Vec<PendingTool>,
+    read_memory: ReadMemory,
     model_task: Option<JoinHandle<()>>,
     btw_task: Option<JoinHandle<()>>,
     shell_tasks: HashMap<String, JoinHandle<()>>,
@@ -122,7 +147,6 @@ impl App {
     fn new(config: Config, config_path: Option<PathBuf>) -> Result<Self> {
         let (provider, model) = config.provider_and_model(None, None)?;
         let store = SessionStore::open(&config.data_dir()?)?;
-        let session_id = store.create_session(&provider, &model)?;
         let cwd = config.working_directory()?;
         let shell = ShellRunner::new(cwd.clone(), config.shell.max_output_bytes);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -132,13 +156,15 @@ impl App {
             config,
             config_path,
             store,
-            session_id,
+            session_id: None,
             provider,
             model,
             approvals: SessionApprovals::default(),
             shell,
             cwd,
             input: String::new(),
+            cursor: 0,
+            completion_selected: 0,
             status: "Ready".to_string(),
             mode: Mode::Normal,
             scroll: 0,
@@ -147,7 +173,8 @@ impl App {
             assistant_message_index: None,
             thinking_message_index: None,
             btw_buffer: String::new(),
-            pending_commands: Vec::new(),
+            pending_tools: Vec::new(),
+            read_memory: ReadMemory::default(),
             model_task: None,
             btw_task: None,
             shell_tasks: HashMap::new(),
@@ -224,20 +251,78 @@ impl App {
 
         match key.code {
             KeyCode::Enter => {
-                let input = self.input.trim().to_string();
-                self.input.clear();
-                if input.is_empty() {
-                    return Ok(false);
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.input.insert(self.cursor, '\n');
+                    self.cursor += 1;
+                } else {
+                    if self.complete_slash_on_enter() {
+                        return Ok(false);
+                    }
+                    let input = self.input.trim().to_string();
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.completion_selected = 0;
+                    if input.is_empty() {
+                        return Ok(false);
+                    }
+                    if let Some(command) = parse_slash(&input) {
+                        return self.handle_slash(command).await;
+                    }
+                    self.submit_user_message(input).await?;
                 }
-                if let Some(command) = parse_slash(&input) {
-                    return self.handle_slash(command).await;
-                }
-                self.submit_user_message(input).await?;
             }
             KeyCode::Backspace => {
-                self.input.pop();
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.input.remove(self.cursor);
+                    self.clamp_completion_selection();
+                }
             }
-            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Delete => {
+                if self.cursor < self.input.len() {
+                    self.input.remove(self.cursor);
+                    self.clamp_completion_selection();
+                }
+            }
+            KeyCode::Left => {
+                if self.cursor > 0 {
+                    self.cursor = self.input[..self.cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                }
+            }
+            KeyCode::Right => {
+                if self.cursor < self.input.len() {
+                    self.cursor = self.input[self.cursor..]
+                        .char_indices()
+                        .nth(1)
+                        .map(|(i, _)| self.cursor + i)
+                        .unwrap_or(self.input.len());
+                }
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Char(c) => {
+                self.input.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                self.clamp_completion_selection();
+            }
+            KeyCode::Tab => {
+                if self.complete_selected_slash_command() {
+                    return Ok(false);
+                }
+            }
+            KeyCode::Up if self.slash_completion_visible() => {
+                self.completion_selected = self.completion_selected.saturating_sub(1);
+            }
+            KeyCode::Down if self.slash_completion_visible() => {
+                let len = self.slash_completion_items().len();
+                if len > 0 {
+                    self.completion_selected = (self.completion_selected + 1).min(len - 1);
+                }
+            }
             KeyCode::Up => self.scroll = self.scroll.saturating_add(1),
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
             _ => {}
@@ -264,6 +349,7 @@ impl App {
                 self.status = "/provider is deprecated; use /models".to_string();
                 self.mode = Mode::ModelPicker { selected: 0 };
             }
+            SlashCommand::New => self.reset_to_home(),
             SlashCommand::Cancel(job_id) => self.cancel(job_id),
             SlashCommand::Help => self.push_system(help_text()),
             SlashCommand::Unknown(name) => self.status = format!("Unknown command: {name}"),
@@ -271,13 +357,101 @@ impl App {
         Ok(false)
     }
 
+    fn reset_to_home(&mut self) {
+        if self.has_running_work() {
+            self.status = "Work is running. Use /cancel first, then /new.".to_string();
+            return;
+        }
+        self.session_id = None;
+        self.messages = opening_messages(&self.config);
+        self.input.clear();
+        self.cursor = 0;
+        self.completion_selected = 0;
+        self.mode = Mode::Normal;
+        self.scroll = 0;
+        self.assistant_buffer.clear();
+        self.thinking_buffer.clear();
+        self.assistant_message_index = None;
+        self.thinking_message_index = None;
+        self.btw_buffer.clear();
+        self.pending_tools.clear();
+        self.approvals = SessionApprovals::default();
+        self.read_memory = ReadMemory::default();
+        self.status = "Ready".to_string();
+    }
+
+    fn slash_completion_prefix(&self) -> Option<&str> {
+        if self.input.starts_with('/') && !self.input[..self.cursor].contains(char::is_whitespace) {
+            Some(&self.input[..self.cursor])
+        } else {
+            None
+        }
+    }
+
+    fn slash_completion_items(&self) -> Vec<CommandInfo> {
+        self.slash_completion_prefix()
+            .map(command_suggestions)
+            .unwrap_or_default()
+    }
+
+    fn slash_completion_visible(&self) -> bool {
+        !self.slash_completion_items().is_empty()
+    }
+
+    fn clamp_completion_selection(&mut self) {
+        let len = self.slash_completion_items().len();
+        if len == 0 {
+            self.completion_selected = 0;
+        } else if self.completion_selected >= len {
+            self.completion_selected = len - 1;
+        }
+    }
+
+    fn complete_selected_slash_command(&mut self) -> bool {
+        let items = self.slash_completion_items();
+        let Some(item) = items.get(self.completion_selected).copied() else {
+            return false;
+        };
+        self.input = if item.takes_argument {
+            format!("{} ", item.name)
+        } else {
+            item.name.to_string()
+        };
+        self.cursor = self.input.len();
+        self.completion_selected = 0;
+        true
+    }
+
+    fn complete_slash_on_enter(&mut self) -> bool {
+        let Some(prefix) = self.slash_completion_prefix() else {
+            return false;
+        };
+        if command_info(prefix).is_some() {
+            return false;
+        }
+        self.complete_selected_slash_command()
+    }
+
+    fn ensure_session(&mut self) -> Result<()> {
+        if self.session_id.is_none() {
+            let id = self.store.create_session(&self.provider, &self.model)?;
+            self.session_id = Some(id);
+        }
+        Ok(())
+    }
+
+    fn sid(&self) -> &str {
+        self.session_id.as_deref().expect("session not created")
+    }
+
     async fn submit_user_message(&mut self, input: String) -> Result<()> {
         if self.model_task.is_some() {
             self.status = "Model is already working; use /btw for side questions.".to_string();
             return Ok(());
         }
+        self.ensure_session()?;
         self.store
-            .append_message(&self.session_id, "user", &input, MessageKind::Chat, true)?;
+            .append_message(self.sid(), "user", &input, MessageKind::Chat, true)?;
         self.messages.push(UiMessage {
             role: "user".to_string(),
             content: input,
@@ -288,7 +462,7 @@ impl App {
         self.thinking_buffer.clear();
         let context = build_context(
             self.config.system_prompt.as_deref(),
-            &self.store.context_messages(&self.session_id)?,
+            &self.store.context_messages(self.sid())?,
         );
         self.start_model_stream(context);
         self.status = format!("Streaming from {}/{}", self.provider, self.model);
@@ -341,6 +515,7 @@ impl App {
             self.status = "A /btw question is already running".to_string();
             return Ok(());
         }
+        self.ensure_session()?;
         self.btw_buffer.clear();
         self.messages.push(UiMessage {
             role: "btw".to_string(),
@@ -350,7 +525,7 @@ impl App {
         });
         let mut context = build_context(
             self.config.system_prompt.as_deref(),
-            &self.store.context_messages(&self.session_id)?,
+            &self.store.context_messages(self.sid())?,
         );
         context.push(crate::agent::chat_message("user", question));
         let config = self.config.clone();
@@ -406,6 +581,13 @@ impl App {
                     );
                 }
             }
+            AppEvent::Model(StreamEvent::ToolCall(call)) => {
+                if let Some(request) = read_request_from_tool_call(&call) {
+                    self.pending_tools.push(PendingTool::Read(request));
+                } else if let Some(command) = bash_command_from_tool_call(&call) {
+                    self.pending_tools.push(PendingTool::Bash(command));
+                }
+            }
             AppEvent::Model(StreamEvent::Error(error)) => {
                 self.model_task.take();
                 self.status = format!("Provider error: {error}");
@@ -414,23 +596,31 @@ impl App {
                 self.model_task.take();
                 if !self.thinking_buffer.is_empty() {
                     self.store.append_message(
-                        &self.session_id,
+                        self.sid(),
                         "assistant",
                         &self.thinking_buffer,
                         MessageKind::Thinking,
                         false,
                     )?;
                 }
-                self.store.append_message(
-                    &self.session_id,
-                    "assistant",
-                    &self.assistant_buffer,
-                    MessageKind::Chat,
-                    true,
-                )?;
-                self.pending_commands = extract_bash_requests(&self.assistant_buffer);
+                if !self.assistant_buffer.trim().is_empty() {
+                    self.store.append_message(
+                        self.sid(),
+                        "assistant",
+                        &self.assistant_buffer,
+                        MessageKind::Chat,
+                        true,
+                    )?;
+                }
+                if self.pending_tools.is_empty() {
+                    self.pending_tools = extract_bash_requests(&self.assistant_buffer)
+                        .into_iter()
+                        .map(PendingTool::Bash)
+                        .collect();
+                }
                 self.status = "Done".to_string();
-                self.process_next_command()?;
+                let should_continue = !self.pending_tools.is_empty();
+                self.process_next_tool(should_continue)?;
             }
             AppEvent::Btw(StreamEvent::Content(text))
             | AppEvent::Btw(StreamEvent::Thinking(text)) => {
@@ -452,13 +642,16 @@ impl App {
                 self.btw_task.take();
                 self.status = "/btw answered outside main context".to_string();
             }
+            AppEvent::Btw(StreamEvent::ToolCall(_)) => {
+                self.status = "/btw ignored a tool call outside main context".to_string();
+            }
             AppEvent::ShellDone(job_id, result) => {
                 self.shell_tasks.remove(&job_id);
                 match result {
                     Ok(output) => {
                         let text = output.to_context_text();
                         self.store.append_message(
-                            &self.session_id,
+                            self.sid(),
                             "tool",
                             &text,
                             MessageKind::Tool,
@@ -473,50 +666,106 @@ impl App {
                     }
                     Err(error) => self.status = format!("Shell job {job_id} failed: {error}"),
                 }
-                self.process_next_command()?;
-                if self.pending_commands.is_empty()
-                    && self.shell_tasks.is_empty()
-                    && self.model_task.is_none()
-                    && matches!(self.mode, Mode::Normal)
-                {
-                    let context = build_context(
-                        self.config.system_prompt.as_deref(),
-                        &self.store.context_messages(&self.session_id)?,
-                    );
-                    self.start_model_stream(context);
-                    self.status = "Tool output delivered; continuing model turn".to_string();
-                }
+                self.process_next_tool(true)?;
             }
         }
         Ok(())
     }
 
-    fn process_next_command(&mut self) -> Result<()> {
-        if self.pending_commands.is_empty() {
-            return Ok(());
-        }
-        let command = self.pending_commands.remove(0);
-        match self.policy.classify(&command, &self.approvals) {
-            Decision::Allow => self.start_shell(command),
-            Decision::NeedsApproval { reason } => {
-                self.mode = Mode::Approval {
-                    command,
-                    reason,
-                    selected: 0,
-                };
+    fn process_next_tool(&mut self, continue_when_empty: bool) -> Result<()> {
+        while !self.pending_tools.is_empty() {
+            match self.pending_tools.remove(0) {
+                PendingTool::Read(request) => self.run_read_tool(request)?,
+                PendingTool::Bash(command) => {
+                    let cwd = self.cwd.clone();
+                    let read_memory = &mut self.read_memory;
+                    match self.policy.classify_with_read_checker(
+                        &command,
+                        &self.approvals,
+                        |target| read_memory.allows_write_to(&cwd, target),
+                    ) {
+                        Decision::Allow => {
+                            self.start_shell(command);
+                            return Ok(());
+                        }
+                        Decision::NeedsApproval { reason } => {
+                            self.mode = Mode::Approval {
+                                command,
+                                reason,
+                                selected: 0,
+                            };
+                            return Ok(());
+                        }
+                        Decision::Deny { reason } => {
+                            self.store.append_message(
+                                self.sid(),
+                                "user",
+                                &format!("Denied command `{command}`. Reason: {reason}"),
+                                MessageKind::Approval,
+                                true,
+                            )?;
+                            self.status = format!("Denied command: {reason}");
+                        }
+                    }
+                }
             }
-            Decision::Deny { reason } => {
+        }
+
+        if continue_when_empty {
+            self.continue_model_after_tool_output()?;
+        }
+        Ok(())
+    }
+
+    fn run_read_tool(&mut self, request: ReadRequest) -> Result<()> {
+        match run_read(&self.cwd, &request) {
+            Ok(output) => {
+                self.read_memory.mark(output.resolved_path.clone());
+                let context_text = read_context_text(&output);
                 self.store.append_message(
-                    &self.session_id,
-                    "user",
-                    &format!("Denied command `{command}`. Reason: {reason}"),
-                    MessageKind::Approval,
+                    self.sid(),
+                    "read",
+                    &context_text,
+                    MessageKind::Tool,
                     true,
                 )?;
-                self.status = format!("Denied command: {reason}");
-                self.process_next_command()?;
+                self.messages.push(UiMessage {
+                    role: "read".to_string(),
+                    content: read_display_text(&output),
+                    kind: MessageKind::Tool,
+                    collapsed: false,
+                });
+                self.status = read_display_text(&output);
+            }
+            Err(error) => {
+                let text = format!("Read `{}` failed: {error}", request.path);
+                self.store
+                    .append_message(self.sid(), "read", &text, MessageKind::Tool, true)?;
+                self.messages.push(UiMessage {
+                    role: "read".to_string(),
+                    content: text.clone(),
+                    kind: MessageKind::Tool,
+                    collapsed: false,
+                });
+                self.status = text;
             }
         }
+        Ok(())
+    }
+
+    fn continue_model_after_tool_output(&mut self) -> Result<()> {
+        if !self.shell_tasks.is_empty()
+            || self.model_task.is_some()
+            || !matches!(self.mode, Mode::Normal)
+        {
+            return Ok(());
+        }
+        let context = build_context(
+            self.config.system_prompt.as_deref(),
+            &self.store.context_messages(self.sid())?,
+        );
+        self.start_model_stream(context);
+        self.status = "Tool output delivered; continuing model turn".to_string();
         Ok(())
     }
 
@@ -546,7 +795,7 @@ impl App {
         reason: String,
         selected: usize,
     ) -> Result<bool> {
-        let labels = ["Allow once", "Allow session", "Allow permanently", "Deny"];
+        let labels = approval_labels();
         match key.code {
             KeyCode::Esc => self.mode = Mode::Normal,
             KeyCode::Up => {
@@ -582,9 +831,9 @@ impl App {
                             "approved permanently",
                         )?;
                     }
-                    _ => {
+                    3 => {
                         self.store.append_message(
-                            &self.session_id,
+                            self.sid(),
                             "user",
                             &format!(
                                 "Denied command `{command}`. User did not provide a redirect."
@@ -593,7 +842,16 @@ impl App {
                             true,
                         )?;
                         self.mode = Mode::Normal;
-                        self.process_next_command()?;
+                        self.process_next_tool(true)?;
+                        return Ok(false);
+                    }
+                    _ => {
+                        self.open_command_in_editor(&command)?;
+                        self.mode = Mode::Approval {
+                            command,
+                            reason,
+                            selected,
+                        };
                         return Ok(false);
                     }
                 }
@@ -605,9 +863,44 @@ impl App {
         Ok(false)
     }
 
+    fn open_command_in_editor(&mut self, command: &str) -> Result<()> {
+        let path = std::env::temp_dir().join(format!("a13code-command-{}.sh", Uuid::new_v4()));
+        fs::write(&path, command)?;
+
+        disable_raw_mode()?;
+        execute!(io::stdout(), LeaveAlternateScreen)?;
+
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "vi".to_string());
+        let mut parts = shell_words::split(&editor)
+            .ok()
+            .filter(|parts| !parts.is_empty())
+            .unwrap_or_else(|| vec![editor]);
+        let program = parts.remove(0);
+        let status = ProcessCommand::new(program).args(parts).arg(&path).status();
+
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        enable_raw_mode()?;
+
+        let _ = fs::remove_file(&path);
+        match status {
+            Ok(status) if status.success() => {
+                self.status = "Returned from command viewer".to_string();
+            }
+            Ok(status) => {
+                self.status = format!("Command viewer exited with {status}");
+            }
+            Err(error) => {
+                self.status = format!("Could not open command viewer: {error}");
+            }
+        }
+        Ok(())
+    }
+
     fn record_approval(&self, command: &str, scope: ApprovalScope, note: &str) -> Result<()> {
         self.store.append_message(
-            &self.session_id,
+            self.sid(),
             "user",
             &format!("{note}: `{command}` ({scope:?})"),
             MessageKind::Approval,
@@ -660,12 +953,12 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(session) = sessions.get(selected) {
-                    self.session_id = session.id.clone();
+                    self.session_id = Some(session.id.clone());
                     self.provider = session.provider.clone();
                     self.model = session.model.clone();
                     self.messages = self
                         .store
-                        .messages(&self.session_id)?
+                        .messages(&session.id)?
                         .into_iter()
                         .map(ui_from_stored)
                         .collect();
@@ -725,8 +1018,9 @@ impl App {
             return Ok(());
         }
         self.model = model;
-        self.store
-            .update_model(&self.session_id, &self.provider, &self.model)?;
+        if let Some(sid) = &self.session_id {
+            self.store.update_model(sid, &self.provider, &self.model)?;
+        }
         self.status = format!("Model switched to {}", self.model);
         Ok(())
     }
@@ -743,8 +1037,9 @@ impl App {
             .next()
             .cloned()
             .unwrap_or_else(|| self.model.clone());
-        self.store
-            .update_model(&self.session_id, &self.provider, &self.model)?;
+        if let Some(sid) = &self.session_id {
+            self.store.update_model(sid, &self.provider, &self.model)?;
+        }
         self.status = format!("Provider switched to {}", self.provider);
         Ok(())
     }
@@ -760,8 +1055,9 @@ impl App {
         }
         self.provider = provider;
         self.model = model;
-        self.store
-            .update_model(&self.session_id, &self.provider, &self.model)?;
+        if let Some(sid) = &self.session_id {
+            self.store.update_model(sid, &self.provider, &self.model)?;
+        }
         self.status = format!("Model switched to {}/{}", self.provider, self.model);
         Ok(())
     }
@@ -903,11 +1199,13 @@ impl App {
     }
 
     fn render(&self, frame: &mut Frame) {
+        let content_width = frame.area().width.saturating_sub(2) as usize;
+        let input_height = self.input_height(content_width);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(8),
-                Constraint::Length(3),
+                Constraint::Length(input_height),
                 Constraint::Length(2),
             ])
             .split(frame.area());
@@ -917,6 +1215,7 @@ impl App {
             self.render_messages(frame, chunks[0]);
         }
         self.render_input(frame, chunks[1]);
+        self.render_slash_completions(frame, chunks[0]);
         self.render_status(frame, chunks[2]);
         match &self.mode {
             Mode::ResumePicker { selected } => self.render_picker(
@@ -936,6 +1235,54 @@ impl App {
             Mode::ConfirmExit => self.render_confirm(frame),
             Mode::Normal => {}
         }
+    }
+
+    fn render_slash_completions(&self, frame: &mut Frame, area: Rect) {
+        let items = self.slash_completion_items();
+        if items.is_empty() {
+            return;
+        }
+        let visible = items.len().min(6);
+        let selected = self.completion_selected.min(items.len() - 1);
+        let start = selected.saturating_sub(visible.saturating_sub(1));
+        let end = (start + visible).min(items.len());
+        let height = (end - start + 1) as u16;
+        let popup = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y + area.height.saturating_sub(height),
+            width: area.width.saturating_sub(2),
+            height,
+        };
+        let mut lines = Vec::new();
+        for (idx, item) in items[start..end].iter().enumerate() {
+            let actual = start + idx;
+            let selected_item = actual == selected;
+            let marker = if selected_item { "> " } else { "  " };
+            let command_style = if selected_item {
+                accent_alt_style()
+            } else {
+                subtle_style()
+            };
+            let desc_style = if selected_item {
+                subtle_style()
+            } else {
+                muted_style()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, accent_alt_style()),
+                Span::styled(
+                    format!("{:<14}", item.name.trim_start_matches('/')),
+                    command_style,
+                ),
+                Span::styled(item.description, desc_style),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("({}/{})", selected + 1, items.len()),
+            muted_style(),
+        )));
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), popup);
     }
 
     fn render_home(&self, frame: &mut Frame, area: Rect) {
@@ -1059,38 +1406,42 @@ impl App {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(accent_alt_color()))
             .padding(Padding::horizontal(2))
-            .title(Span::styled(" session ", section_style()));
+            .title(Span::styled(" sessions ", section_style()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
         let sessions = self.store.summaries().unwrap_or_default();
-        let mut lines = vec![
-            Line::from(Span::styled("Commands", section_style())),
-            command_line("/models", "switch model/provider"),
-            command_line("/resume", "open previous sessions"),
-            command_line("/btw", "ask outside the main context"),
-            command_line("/cancel", "stop a running shell job"),
-            command_line("/help", "show available commands"),
-            Line::from(""),
-            Line::from(Span::styled("Recent sessions (/resume)", section_style())),
-            Line::from(""),
-        ];
         if sessions.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No previous sessions yet",
-                muted_style(),
-            )));
-        } else {
-            for session in sessions.iter().take(3) {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} local  ", session.updated_at.format("%Y-%m-%d %H:%M")),
-                        muted_style(),
-                    ),
-                    Span::styled(session.title.clone(), subtle_style()),
-                ]));
-            }
+            let lines = vec![
+                Line::from(Span::styled("No previous sessions yet", muted_style())),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "/resume to resume a session",
+                    accent_alt_style(),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+            return;
         }
+        let mut lines = vec![Line::from("")];
+        for session in sessions.iter().take(7) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}  ", session.updated_at.format("%Y-%m-%d %H:%M")),
+                    muted_style(),
+                ),
+                Span::styled(session.title.clone(), subtle_style()),
+                Span::styled(
+                    format!("  {}/{}", session.provider, session.model),
+                    muted_style(),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "/resume to resume a session",
+            accent_alt_style(),
+        )));
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
     }
 
@@ -1112,41 +1463,153 @@ impl App {
         let mut lines = Vec::new();
         for message in &self.messages {
             let style = match message.kind {
-                MessageKind::Thinking => Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::ITALIC),
+                MessageKind::Thinking => thinking_style(),
+                MessageKind::Tool if message.role == "read" => read_tool_style(),
                 MessageKind::Tool => Style::default().fg(Color::Cyan),
                 MessageKind::Btw => Style::default().fg(Color::Yellow),
-                _ if message.role == "assistant" => Style::default().fg(Color::White),
+                _ if message.role == "assistant" => assistant_response_style(),
                 _ if message.role == "user" => Style::default().fg(user_message_color()),
                 _ => Style::default().fg(Color::Gray),
             };
+            let is_user = message.role == "user";
             let content = if message.collapsed {
                 first_line(&message.content)
             } else {
                 trim_outer_blank_lines(&message.content)
             };
 
+            if is_user {
+                lines.push(Line::from(""));
+            }
             for line in content.lines() {
                 lines.push(Line::from(Span::styled(line.to_string(), style)));
+            }
+            if is_user {
+                lines.push(Line::from(""));
             }
             lines.push(Line::from(""));
         }
         lines
     }
 
+    fn input_height(&self, content_width: usize) -> u16 {
+        let display = self.input_display(content_width);
+        (display.lines.len() as u16).max(3).min(10)
+    }
+
     fn render_input(&self, frame: &mut Frame, area: Rect) {
-        let prompt = Line::from(vec![
-            Span::styled("> ", prompt_style()),
-            Span::styled(self.input.as_str(), input_style()),
-        ]);
-        let paragraph = Paragraph::new(prompt).block(
-            Block::default()
-                .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(line_color()))
-                .padding(Padding::horizontal(1)),
-        );
+        let content_width = area.width.saturating_sub(2) as usize;
+        let display = self.input_display(content_width);
+
+        let prompt_style = prompt_style();
+        let input_style = input_style();
+        let mut render_lines: Vec<Line<'_>> = Vec::with_capacity(display.lines.len());
+        for (i, line) in display.lines.iter().enumerate() {
+            if i == 0 {
+                render_lines.push(Line::from(vec![
+                    Span::styled("> ", prompt_style),
+                    Span::styled(line.as_str(), input_style),
+                ]));
+            } else {
+                render_lines.push(Line::from(Span::styled(line.as_str(), input_style)));
+            }
+        }
+
+        let paragraph =
+            Paragraph::new(render_lines).block(Block::default().padding(Padding::horizontal(1)));
         frame.render_widget(paragraph, area);
+        frame.set_cursor_position((
+            area.x + 1 + display.cursor_col as u16,
+            area.y + display.cursor_row as u16,
+        ));
+    }
+
+    fn input_display(&self, content_width: usize) -> InputDisplay {
+        let first_width = content_width.saturating_sub(2).max(1);
+        let rest_width = content_width.max(1);
+        let mut lines = Vec::new();
+        let mut cursor_row = 0usize;
+        let mut cursor_col = 0usize;
+        let mut found_cursor = false;
+
+        if self.input.is_empty() {
+            lines.push(String::new());
+            cursor_col = 2;
+            return InputDisplay {
+                lines,
+                cursor_row,
+                cursor_col,
+            };
+        }
+
+        let mut on_first = true;
+        let mut byte_offset = 0usize;
+
+        for input_line in self.input.split('\n') {
+            let max_w = if on_first { first_width } else { rest_width };
+            let chars: Vec<char> = input_line.chars().collect();
+
+            if chars.is_empty() {
+                if !found_cursor && self.cursor == byte_offset {
+                    cursor_row = lines.len();
+                    cursor_col = if on_first { 2 } else { 0 };
+                    found_cursor = true;
+                }
+                lines.push(String::new());
+                on_first = false;
+                byte_offset += 1;
+                continue;
+            }
+
+            let mut chunk_start = 0usize;
+            while chunk_start < chars.len() {
+                let chunk_end = (chunk_start + max_w).min(chars.len());
+                let chunk_byte_start = byte_offset
+                    + chars[..chunk_start]
+                        .iter()
+                        .map(|c| c.len_utf8())
+                        .sum::<usize>();
+                let chunk_byte_end = chunk_byte_start
+                    + chars[chunk_start..chunk_end]
+                        .iter()
+                        .map(|c| c.len_utf8())
+                        .sum::<usize>();
+
+                if !found_cursor && self.cursor >= chunk_byte_start && self.cursor <= chunk_byte_end
+                {
+                    if self.cursor == chunk_byte_end && chunk_end < chars.len() {
+                        // cursor at end of wrapped chunk, but more chars follow - skip to next chunk
+                    } else {
+                        let char_offset_in_chunk =
+                            self.input[chunk_byte_start..self.cursor].chars().count();
+                        cursor_row = lines.len();
+                        cursor_col =
+                            char_offset_in_chunk + if on_first && chunk_start == 0 { 2 } else { 0 };
+                        found_cursor = true;
+                    }
+                }
+
+                let line_text: String = chars[chunk_start..chunk_end].iter().collect();
+                lines.push(line_text);
+                on_first = false;
+                chunk_start = chunk_end;
+            }
+
+            on_first = false;
+            byte_offset += input_line.len() + 1;
+        }
+
+        if !found_cursor {
+            cursor_row = lines.len().saturating_sub(1);
+            let last = lines.last().map(|l| l.len()).unwrap_or(0);
+            cursor_col = last + if cursor_row == 0 { 2 } else { 0 };
+        }
+
+        InputDisplay {
+            lines,
+            cursor_row,
+            cursor_col,
+        }
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
@@ -1210,7 +1673,9 @@ impl App {
     fn render_approval(&self, frame: &mut Frame, command: &str, reason: &str, selected: usize) {
         let area = centered_rect(76, 42, frame.area());
         frame.render_widget(Clear, area);
-        let labels = ["Allow once", "Allow session", "Allow permanently", "Deny"];
+        let labels = approval_labels();
+        let command_preview =
+            compact_command_preview(command, area.width.saturating_sub(10) as usize, 220);
         let mut lines = vec![
             Line::from(Span::styled("Command needs approval", warning_style())),
             Line::from(vec![
@@ -1219,7 +1684,11 @@ impl App {
             ]),
             Line::from(vec![
                 Span::styled("Command: ", muted_style()),
-                Span::styled(command.to_string(), strong_style()),
+                Span::styled(command_preview, strong_style()),
+            ]),
+            Line::from(vec![
+                Span::styled("Full: ", muted_style()),
+                Span::styled("select View full command", subtle_style()),
             ]),
             Line::from(""),
         ];
@@ -1281,15 +1750,30 @@ fn opening_messages(config: &Config) -> Vec<UiMessage> {
     Vec::new()
 }
 
+fn approval_labels() -> [&'static str; 5] {
+    [
+        "Allow once",
+        "Allow session",
+        "Allow permanently",
+        "Deny",
+        "View full command",
+    ]
+}
+
 fn ui_from_stored(message: StoredMessage) -> UiMessage {
     let role = if message.kind == MessageKind::Thinking {
         "thinking".to_string()
     } else {
         message.role
     };
+    let content = if role == "read" && message.kind == MessageKind::Tool {
+        compact_read_context(&message.content).unwrap_or(message.content)
+    } else {
+        message.content
+    };
     UiMessage {
         role,
-        content: message.content,
+        content,
         kind: message.kind,
         collapsed: false,
     }
@@ -1330,17 +1814,45 @@ fn trim_outer_blank_lines(text: &str) -> String {
     lines[start..end].join("\n")
 }
 
+fn compact_read_context(text: &str) -> Option<String> {
+    let first = text.lines().next()?.trim();
+    let rest = first.strip_prefix("Read `")?;
+    let (path, rest) = rest.split_once("` lines ")?;
+    let (range, _) = rest.split_once(" of ")?;
+    Some(format!("Read {path}[{range}]"))
+}
+
+fn compact_command_preview(command: &str, width_limit: usize, hard_limit: usize) -> String {
+    let one_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_middle(&one_line, width_limit, hard_limit)
+}
+
+fn truncate_middle(text: &str, width_limit: usize, hard_limit: usize) -> String {
+    let limit = width_limit.min(hard_limit).max(24);
+    let char_count = text.chars().count();
+    if char_count <= limit {
+        return text.to_string();
+    }
+    let marker = " ... ";
+    let keep = limit.saturating_sub(marker.chars().count());
+    let front = keep / 2;
+    let back = keep.saturating_sub(front);
+    let start = text.chars().take(front).collect::<String>();
+    let end = text
+        .chars()
+        .rev()
+        .take(back)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+    format!("{start}{marker}{end}")
+}
+
 fn kv_line(label: &'static str, value: String, value_style: Style) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label:<10}"), muted_style()),
         Span::styled(value, value_style),
-    ])
-}
-
-fn command_line(command: &'static str, description: &'static str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{command:<10}"), accent_style()),
-        Span::styled(description, subtle_style()),
     ])
 }
 
@@ -1363,7 +1875,7 @@ fn line_color() -> Color {
 }
 
 fn accent_color() -> Color {
-    Color::Rgb(224, 126, 82)
+    Color::Rgb(172, 106, 222)
 }
 
 fn accent_alt_color() -> Color {
@@ -1376,6 +1888,22 @@ fn warning_color() -> Color {
 
 fn user_message_color() -> Color {
     Color::Rgb(198, 170, 255)
+}
+
+fn assistant_response_style() -> Style {
+    Style::default().fg(Color::Rgb(255, 255, 255))
+}
+
+fn thinking_style() -> Style {
+    Style::default()
+        .fg(Color::Rgb(236, 239, 244))
+        .add_modifier(Modifier::ITALIC)
+}
+
+fn read_tool_style() -> Style {
+    Style::default()
+        .fg(Color::Rgb(80, 190, 255))
+        .add_modifier(Modifier::BOLD)
 }
 
 fn brand_dim_style() -> Style {
@@ -1467,4 +1995,23 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_command_preview_is_one_line_and_truncated() {
+        let command = "python3 -c 'print(1)'\n\npython3 -c 'print(2)'    python3 -c 'print(3)'";
+        let preview = compact_command_preview(command, 32, 32);
+        assert!(!preview.contains('\n'));
+        assert!(preview.contains(" ... "));
+        assert!(preview.chars().count() <= 32);
+    }
+
+    #[test]
+    fn approval_command_preview_keeps_short_commands() {
+        assert_eq!(compact_command_preview("ls   -la", 32, 32), "ls -la");
+    }
 }

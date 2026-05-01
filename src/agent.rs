@@ -1,7 +1,13 @@
 use crate::{
     config::Config,
     policy::{CommandPolicy, Decision, SessionApprovals},
-    provider::{ChatMessage, ProviderClient, StreamEvent, build_context, extract_bash_requests},
+    provider::{
+        ChatMessage, ProviderClient, StreamEvent, ToolCall, bash_command_from_tool_call,
+        build_context, extract_bash_requests,
+    },
+    read_tool::{
+        ReadMemory, ReadRequest, read_context_text, read_request_from_tool_call, run_read,
+    },
     session::{MessageKind, SessionStore},
     shell::ShellRunner,
 };
@@ -14,6 +20,11 @@ pub struct OneShotOptions {
     pub model: Option<String>,
     pub prompt: String,
     pub auto_approve: bool,
+}
+
+enum PendingCliTool {
+    Bash(String),
+    Read(ReadRequest),
 }
 
 pub async fn run_one_shot(config: Config, options: OneShotOptions) -> Result<()> {
@@ -31,13 +42,15 @@ pub async fn run_one_shot(config: Config, options: OneShotOptions) -> Result<()>
     let policy = CommandPolicy::from_config(&config.shell);
     let mut approvals = SessionApprovals::default();
     let shell = ShellRunner::new(config.working_directory()?, config.shell.max_output_bytes);
+    let cwd = config.working_directory()?;
+    let mut read_memory = ReadMemory::default();
 
     for _ in 0..8 {
         let context = build_context(
             config.system_prompt.as_deref(),
             &store.context_messages(&session_id)?,
         );
-        let (assistant, thinking) =
+        let (assistant, thinking, tool_calls) =
             stream_once(config.clone(), provider.clone(), model.clone(), context).await;
         println!();
         if !thinking.is_empty() {
@@ -57,45 +70,95 @@ pub async fn run_one_shot(config: Config, options: OneShotOptions) -> Result<()>
             true,
         )?;
 
-        let commands = extract_bash_requests(&assistant);
-        if commands.is_empty() {
+        let mut tools = tool_calls
+            .iter()
+            .filter_map(|call| {
+                read_request_from_tool_call(call)
+                    .map(PendingCliTool::Read)
+                    .or_else(|| bash_command_from_tool_call(call).map(PendingCliTool::Bash))
+            })
+            .collect::<Vec<_>>();
+        if tools.is_empty() {
+            tools = extract_bash_requests(&assistant)
+                .into_iter()
+                .map(PendingCliTool::Bash)
+                .collect();
+        }
+        if tools.is_empty() {
             break;
         }
-        let mut ran_command = false;
-        for command in commands {
-            match policy.classify(&command, &approvals) {
-                Decision::Allow => {
-                    run_and_store(&store, &session_id, &shell, command).await?;
-                    ran_command = true;
+        let mut ran_tool = false;
+        for tool in tools {
+            match tool {
+                PendingCliTool::Read(request) => {
+                    match run_read(&cwd, &request) {
+                        Ok(output) => {
+                            read_memory.mark(output.resolved_path.clone());
+                            let text = read_context_text(&output);
+                            println!("{text}");
+                            store.append_message(
+                                &session_id,
+                                "read",
+                                &text,
+                                MessageKind::Tool,
+                                true,
+                            )?;
+                        }
+                        Err(error) => {
+                            let text = format!("Read `{}` failed: {error}", request.path);
+                            eprintln!("{text}");
+                            store.append_message(
+                                &session_id,
+                                "read",
+                                &text,
+                                MessageKind::Tool,
+                                true,
+                            )?;
+                        }
+                    }
+                    ran_tool = true;
                 }
-                Decision::NeedsApproval { reason } if options.auto_approve => {
-                    approvals.allow(&command);
-                    store.append_message(
-                        &session_id,
-                        "user",
-                        &format!("Approved command `{command}` for this CLI run. Reason: {reason}"),
-                        MessageKind::Approval,
-                        true,
-                    )?;
-                    run_and_store(&store, &session_id, &shell, command).await?;
-                    ran_command = true;
-                }
-                Decision::NeedsApproval { reason } => {
-                    eprintln!("command needs approval: `{command}` ({reason})");
-                }
-                Decision::Deny { reason } => {
-                    store.append_message(
-                        &session_id,
-                        "user",
-                        &format!("Denied command `{command}`. Reason: {reason}"),
-                        MessageKind::Approval,
-                        true,
-                    )?;
-                    eprintln!("command denied: `{command}` ({reason})");
+                PendingCliTool::Bash(command) => {
+                    match policy.classify_with_read_checker(&command, &approvals, |target| {
+                        read_memory.allows_write_to(&cwd, target)
+                    }) {
+                        Decision::Allow => {
+                            run_and_store(&store, &session_id, &shell, command).await?;
+                            ran_tool = true;
+                        }
+                        Decision::NeedsApproval { reason } if options.auto_approve => {
+                            approvals.allow(&command);
+                            store.append_message(
+                                &session_id,
+                                "user",
+                                &format!(
+                                    "Approved command `{command}` for this CLI run. Reason: {reason}"
+                                ),
+                                MessageKind::Approval,
+                                true,
+                            )?;
+                            run_and_store(&store, &session_id, &shell, command).await?;
+                            ran_tool = true;
+                        }
+                        Decision::NeedsApproval { reason } => {
+                            eprintln!("command needs approval: `{command}` ({reason})");
+                        }
+                        Decision::Deny { reason } => {
+                            store.append_message(
+                                &session_id,
+                                "user",
+                                &format!("Denied command `{command}`. Reason: {reason}"),
+                                MessageKind::Approval,
+                                true,
+                            )?;
+                            eprintln!("command denied: `{command}` ({reason})");
+                            ran_tool = true;
+                        }
+                    }
                 }
             }
         }
-        if !ran_command {
+        if !ran_tool {
             break;
         }
     }
@@ -107,7 +170,7 @@ async fn stream_once(
     provider: String,
     model: String,
     context: Vec<ChatMessage>,
-) -> (String, String) {
+) -> (String, String, Vec<ToolCall>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let client = ProviderClient::new();
@@ -121,6 +184,7 @@ async fn stream_once(
 
     let mut assistant = String::new();
     let mut thinking = String::new();
+    let mut tool_calls = Vec::new();
     while let Some(event) = rx.recv().await {
         match event {
             StreamEvent::Content(text) => {
@@ -133,6 +197,9 @@ async fn stream_once(
                 io::stderr().flush().ok();
                 thinking.push_str(&text);
             }
+            StreamEvent::ToolCall(call) => {
+                tool_calls.push(call);
+            }
             StreamEvent::Error(error) => {
                 eprintln!("\nprovider error: {error}");
                 break;
@@ -140,7 +207,7 @@ async fn stream_once(
             StreamEvent::Done => break,
         }
     }
-    (assistant, thinking)
+    (assistant, thinking, tool_calls)
 }
 
 async fn run_and_store(

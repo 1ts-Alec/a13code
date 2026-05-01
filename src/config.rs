@@ -147,8 +147,8 @@ impl Default for ShellConfig {
             working_directory: None,
             require_read_before_write: true,
             allow_commands: [
-                "pwd", "ls", "rg", "grep", "find", "cat", "head", "tail", "wc", "date", "git",
-                "cargo", "echo",
+                "pwd", "cd", "ls", "rg", "grep", "find", "cat", "head", "tail", "sort", "wc",
+                "date", "git", "cargo", "echo",
             ]
             .into_iter()
             .map(str::to_string)
@@ -293,7 +293,7 @@ defaults:
 shell:
   working_directory: null
   require_read_before_write: true
-  allow_commands: [pwd, ls, rg, grep, find, cat, head, tail, wc, date, git, cargo, echo]
+  allow_commands: [pwd, cd, ls, rg, grep, find, cat, head, tail, sort, wc, date, git, cargo, echo]
   approval_commands: [rm, rmdir, mv, cp, chmod, chown, dd, sudo, curl, wget, python, python3, perl, sed, tee, git]
   deny_commands: []
   max_output_bytes: 120000

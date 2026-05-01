@@ -218,7 +218,7 @@ fn parse_kind(kind: &str) -> MessageKind {
 
 fn normalize_role(role: &str) -> String {
     match role {
-        "tool" => "user".to_string(),
+        "tool" | "read" => "user".to_string(),
         other => other.to_string(),
     }
 }

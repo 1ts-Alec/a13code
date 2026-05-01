@@ -50,14 +50,23 @@ impl CommandPolicy {
     }
 
     pub fn classify(&self, command: &str, session: &SessionApprovals) -> Decision {
+        self.classify_with_read_checker(command, session, |_| true)
+    }
+
+    pub fn classify_with_read_checker<F>(
+        &self,
+        command: &str,
+        session: &SessionApprovals,
+        mut has_fresh_read: F,
+    ) -> Decision
+    where
+        F: FnMut(&str) -> bool,
+    {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Decision::Deny {
                 reason: "empty command".to_string(),
             };
-        }
-        if session.contains(trimmed) {
-            return Decision::Allow;
         }
 
         if has_shell_expansion(trimmed) {
@@ -72,7 +81,7 @@ impl CommandPolicy {
         };
         if segments.len() > 1 {
             for segment in segments {
-                match self.classify_simple(&segment) {
+                match self.classify_simple(&segment, session, &mut has_fresh_read) {
                     Decision::Allow => {}
                     Decision::Deny { reason } => return Decision::Deny { reason },
                     Decision::NeedsApproval { reason } => {
@@ -85,12 +94,39 @@ impl CommandPolicy {
             return Decision::Allow;
         }
 
-        self.classify_simple(trimmed)
+        self.classify_simple(trimmed, session, &mut has_fresh_read)
     }
 
-    fn classify_simple(&self, command: &str) -> Decision {
-        let tokens = match safe_tokens(command) {
-            Ok(tokens) if !tokens.is_empty() => tokens,
+    fn classify_simple<F>(
+        &self,
+        command: &str,
+        session: &SessionApprovals,
+        has_fresh_read: &mut F,
+    ) -> Decision
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let pipeline_segments = match split_pipeline_segments(command) {
+            Ok(segments) => segments,
+            Err(reason) => return Decision::NeedsApproval { reason },
+        };
+        if pipeline_segments.len() > 1 {
+            for segment in pipeline_segments {
+                match self.classify_simple(&segment, session, has_fresh_read) {
+                    Decision::Allow => {}
+                    Decision::Deny { reason } => return Decision::Deny { reason },
+                    Decision::NeedsApproval { reason } => {
+                        return Decision::NeedsApproval {
+                            reason: format!("pipeline command segment `{segment}`: {reason}"),
+                        };
+                    }
+                }
+            }
+            return Decision::Allow;
+        }
+
+        let parsed = match safe_tokens(command) {
+            Ok(parsed) if !parsed.tokens.is_empty() => parsed,
             Ok(_) => {
                 return Decision::Deny {
                     reason: "empty command".to_string(),
@@ -98,6 +134,7 @@ impl CommandPolicy {
             }
             Err(reason) => return Decision::NeedsApproval { reason },
         };
+        let tokens = parsed.tokens;
         let exe = base_command(&tokens[0]);
 
         if self.deny.contains(exe) {
@@ -106,15 +143,44 @@ impl CommandPolicy {
             };
         }
 
-        if command_edits_files(&tokens) {
+        let edit = edit_analysis(&tokens, &parsed.redirection_targets);
+        if edit.edits_files {
+            if self.require_read_before_write {
+                if edit.targets.is_empty() {
+                    return Decision::Deny {
+                        reason: "command may edit files, but A13Code could not determine which files to verify with the read tool".to_string(),
+                    };
+                }
+                let missing = edit
+                    .targets
+                    .iter()
+                    .filter(|target| !has_fresh_read(target))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    return Decision::Deny {
+                        reason: format!(
+                            "read tool must read these existing file(s) before editing: {}",
+                            missing.join(", ")
+                        ),
+                    };
+                }
+            }
             let reason = if self.require_read_before_write {
-                "command may edit files and read-before-write is enabled"
+                "command may edit files and fresh read-before-write checks passed"
             } else {
                 "command may edit files"
             };
+            if session.contains(command) {
+                return Decision::Allow;
+            }
             return Decision::NeedsApproval {
                 reason: reason.to_string(),
             };
+        }
+
+        if session.contains(command) {
+            return Decision::Allow;
         }
 
         if exe == "git" && git_subcommand_needs_approval(&tokens) {
@@ -142,7 +208,12 @@ impl CommandPolicy {
     }
 }
 
-fn safe_tokens(command: &str) -> Result<Vec<String>, String> {
+struct ParsedTokens {
+    tokens: Vec<String>,
+    redirection_targets: Vec<String>,
+}
+
+fn safe_tokens(command: &str) -> Result<ParsedTokens, String> {
     let tokens = match shell_words::split(command) {
         Ok(tokens) if !tokens.is_empty() => tokens,
         _ => {
@@ -151,26 +222,40 @@ fn safe_tokens(command: &str) -> Result<Vec<String>, String> {
     };
 
     let mut safe = Vec::new();
+    let mut redirection_targets = Vec::new();
     let mut iter = tokens.into_iter().peekable();
     while let Some(token) = iter.next() {
         if is_safe_inline_redirect(&token) {
             continue;
         }
-        if is_redirect_operator(&token) {
+        if is_input_redirect_operator(&token) {
+            return Err("input redirection requires review".to_string());
+        }
+        if is_output_redirect_operator(&token) {
             let Some(target) = iter.next() else {
                 return Err("redirection without a target requires review".to_string());
             };
             if is_dev_null(&target) {
                 continue;
             }
-            return Err("output redirection to files requires approval".to_string());
+            redirection_targets.push(target);
+            continue;
+        }
+        if let Some(target) = inline_output_redirect_target(&token) {
+            if !is_dev_null(target) {
+                redirection_targets.push(target.to_string());
+            }
+            continue;
         }
         if token.contains('>') || token.contains('<') {
             return Err("redirection requires review".to_string());
         }
         safe.push(token);
     }
-    Ok(safe)
+    Ok(ParsedTokens {
+        tokens: safe,
+        redirection_targets,
+    })
 }
 
 fn is_safe_inline_redirect(token: &str) -> bool {
@@ -180,8 +265,23 @@ fn is_safe_inline_redirect(token: &str) -> bool {
     )
 }
 
-fn is_redirect_operator(token: &str) -> bool {
-    matches!(token, ">" | "1>" | "2>" | "&>" | ">>" | "1>>" | "2>>" | "<")
+fn is_output_redirect_operator(token: &str) -> bool {
+    matches!(token, ">" | "1>" | "2>" | "&>" | ">>" | "1>>" | "2>>")
+}
+
+fn is_input_redirect_operator(token: &str) -> bool {
+    matches!(token, "<")
+}
+
+fn inline_output_redirect_target(token: &str) -> Option<&str> {
+    for prefix in [">>", "1>>", "2>>", "&>", ">", "1>", "2>"] {
+        if let Some(target) = token.strip_prefix(prefix) {
+            if !target.is_empty() {
+                return Some(target);
+            }
+        }
+    }
+    None
 }
 
 fn is_dev_null(token: &str) -> bool {
@@ -220,9 +320,6 @@ fn split_logical_segments(command: &str) -> Result<Vec<String>, String> {
         }
         if !single && !double {
             let next = chars.get(idx + 1).copied();
-            if c == '|' && next != Some('|') {
-                return Err("pipes require review".to_string());
-            }
             if c == '&' && next == Some('&') {
                 push_segment(&chars, start, idx, &mut segments)?;
                 idx += 2;
@@ -261,6 +358,54 @@ fn push_segment(
     }
     segments.push(segment.to_string());
     Ok(())
+}
+
+fn split_pipeline_segments(command: &str) -> Result<Vec<String>, String> {
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let chars = command.chars().collect::<Vec<_>>();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut idx = 0;
+    while idx < chars.len() {
+        let c = chars[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if c == '\'' && !double {
+            single = !single;
+            idx += 1;
+            continue;
+        }
+        if c == '"' && !single {
+            double = !double;
+            idx += 1;
+            continue;
+        }
+        if !single && !double {
+            let next = chars.get(idx + 1).copied();
+            if c == '|' && next != Some('|') {
+                push_segment(&chars, start, idx, &mut segments)?;
+                idx += 1;
+                if next == Some('&') {
+                    idx += 1;
+                }
+                start = idx;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    push_segment(&chars, start, chars.len(), &mut segments)?;
+    Ok(segments)
 }
 
 fn has_shell_expansion(command: &str) -> bool {
@@ -306,19 +451,82 @@ fn base_command(command: &str) -> &str {
     command.rsplit(['/', '\\']).next().unwrap_or(command)
 }
 
-fn command_edits_files(tokens: &[String]) -> bool {
+#[derive(Debug, Default)]
+struct EditAnalysis {
+    edits_files: bool,
+    targets: Vec<String>,
+}
+
+fn edit_analysis(tokens: &[String], redirection_targets: &[String]) -> EditAnalysis {
+    let mut analysis = EditAnalysis {
+        edits_files: !redirection_targets.is_empty(),
+        targets: redirection_targets.to_vec(),
+    };
     let exe = base_command(&tokens[0]);
     match exe {
-        "rm" | "rmdir" | "mv" | "cp" | "chmod" | "chown" | "dd" | "tee" => true,
-        "sed" => tokens
-            .iter()
-            .any(|token| token == "-i" || token.starts_with("-i")),
-        "perl" => tokens
-            .iter()
-            .any(|token| token == "-pi" || token.contains('i')),
-        "python" | "python3" => python_inline_edits(tokens),
-        _ => false,
+        "rm" | "rmdir" | "chmod" | "chown" => {
+            analysis.edits_files = true;
+            analysis
+                .targets
+                .extend(path_args_after_options(&tokens[1..]));
+        }
+        "mv" => {
+            analysis.edits_files = true;
+            analysis
+                .targets
+                .extend(path_args_after_options(&tokens[1..]));
+        }
+        "cp" => {
+            analysis.edits_files = true;
+            if let Some(target) = path_args_after_options(&tokens[1..]).last() {
+                analysis.targets.push(target.clone());
+            }
+        }
+        "dd" => {
+            analysis.edits_files = true;
+            analysis.targets.extend(tokens.iter().filter_map(|token| {
+                token
+                    .strip_prefix("of=")
+                    .filter(|target| !target.is_empty())
+                    .map(str::to_string)
+            }));
+        }
+        "tee" => {
+            analysis.edits_files = true;
+            analysis.targets.extend(
+                path_args_after_options(&tokens[1..])
+                    .into_iter()
+                    .filter(|target| !is_dev_null(target)),
+            );
+        }
+        "sed" => {
+            if sed_in_place(tokens) {
+                analysis.edits_files = true;
+                analysis.targets.extend(sed_targets(tokens));
+            }
+        }
+        "perl" => {
+            if tokens
+                .iter()
+                .any(|token| token == "-pi" || token.contains('i'))
+            {
+                analysis.edits_files = true;
+                analysis
+                    .targets
+                    .extend(path_args_after_options(&tokens[1..]));
+            }
+        }
+        "python" | "python3" => {
+            if python_inline_edits(tokens) {
+                analysis.edits_files = true;
+                analysis.targets.extend(python_inline_targets(tokens));
+            }
+        }
+        _ => {}
     }
+    analysis.targets.sort();
+    analysis.targets.dedup();
+    analysis
 }
 
 fn python_inline_edits(tokens: &[String]) -> bool {
@@ -346,6 +554,84 @@ fn python_inline_edits(tokens: &[String]) -> bool {
     ]
     .iter()
     .any(|needle| code.contains(needle))
+}
+
+fn path_args_after_options(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|token| !token.starts_with('-'))
+        .cloned()
+        .collect()
+}
+
+fn sed_in_place(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .any(|token| token == "-i" || token.starts_with("-i"))
+}
+
+fn sed_targets(tokens: &[String]) -> Vec<String> {
+    if !sed_in_place(tokens) {
+        return Vec::new();
+    }
+    let mut skip_next = false;
+    let mut positional = Vec::new();
+    for token in tokens.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "-i" {
+            continue;
+        }
+        if token == "-e" {
+            skip_next = true;
+            continue;
+        }
+        if token.starts_with("-i") || token.starts_with('-') {
+            continue;
+        }
+        if token.is_empty() {
+            continue;
+        }
+        positional.push(token.clone());
+    }
+    if positional.len() < 2 {
+        return Vec::new();
+    }
+    let skip = if positional.len() >= 3 && positional[0].starts_with('.') {
+        2
+    } else {
+        1
+    };
+    positional.into_iter().skip(skip).collect()
+}
+
+fn python_inline_targets(tokens: &[String]) -> Vec<String> {
+    let Some(pos) = tokens.iter().position(|token| token == "-c") else {
+        return Vec::new();
+    };
+    let Some(code) = tokens.get(pos + 1) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    for marker in ["open(", "Path("] {
+        let mut rest = code.as_str();
+        while let Some(start) = rest.find(marker) {
+            rest = &rest[start + marker.len()..];
+            let trimmed = rest.trim_start();
+            let Some(quote) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                continue;
+            };
+            let after_quote = &trimmed[quote.len_utf8()..];
+            let Some(end) = after_quote.find(quote) else {
+                continue;
+            };
+            targets.push(after_quote[..end].to_string());
+            rest = &after_quote[end + quote.len_utf8()..];
+        }
+    }
+    targets
 }
 
 fn git_subcommand_needs_approval(tokens: &[String]) -> bool {
@@ -409,6 +695,14 @@ mod tests {
             policy().classify("rg hello src", &SessionApprovals::default()),
             Decision::Allow
         );
+        assert_eq!(
+            policy().classify("sort Cargo.toml", &SessionApprovals::default()),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy().classify("cd src", &SessionApprovals::default()),
+            Decision::Allow
+        );
     }
 
     #[test]
@@ -458,6 +752,24 @@ mod tests {
     }
 
     #[test]
+    fn allows_safe_read_only_pipeline() {
+        assert_eq!(
+            policy().classify(
+                r#"find . -type f -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" | head -60"#,
+                &SessionApprovals::default()
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy().classify(
+                "rg Color src | grep -i purple | head -20",
+                &SessionApprovals::default()
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
     fn python_validation_can_pass() {
         assert_eq!(
             policy().classify(
@@ -476,6 +788,38 @@ mod tests {
                 &SessionApprovals::default()
             ),
             Decision::NeedsApproval { .. }
+        ));
+    }
+
+    #[test]
+    fn write_requires_fresh_read_for_target() {
+        assert!(matches!(
+            policy().classify_with_read_checker(
+                "sed -i '' 's/a/b/' src/tui.rs",
+                &SessionApprovals::default(),
+                |_| false
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            policy().classify_with_read_checker(
+                "sed -i '' 's/a/b/' src/tui.rs",
+                &SessionApprovals::default(),
+                |target| target == "src/tui.rs"
+            ),
+            Decision::NeedsApproval { .. }
+        ));
+    }
+
+    #[test]
+    fn redirection_requires_fresh_read_for_existing_target() {
+        assert!(matches!(
+            policy().classify_with_read_checker(
+                "echo hi > src/tui.rs",
+                &SessionApprovals::default(),
+                |_| false
+            ),
+            Decision::Deny { .. }
         ));
     }
 }
