@@ -1,0 +1,3 @@
+[build]
+rustc = "/Users/alec/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc"
+rustdoc = "/Users/alec/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rustdoc"

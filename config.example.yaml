@@ -1,0 +1,77 @@
+ui:
+  ascii_banner: true
+  show_thinking: true
+  collapsed_command_output: true
+
+storage:
+  data_dir: ~/.local/share/a13code
+
+defaults:
+  provider: ollama-cloud
+  model: deepseek-v4-pro
+
+shell:
+  working_directory: null
+  require_read_before_write: true
+  allow_commands: [pwd, ls, rg, grep, find, cat, head, tail, wc, date, git, cargo, echo]
+  approval_commands: [rm, rmdir, mv, cp, chmod, chown, dd, sudo, curl, wget, python, python3, perl, sed, tee, git]
+  deny_commands: []
+  max_output_bytes: 120000
+
+providers:
+  ollama-cloud:
+    name: Ollama Cloud
+    baseURL: https://ollama.com/v1
+    type: openai-compatible
+    apiKey: $OLLAMA_API_KEY
+    models:
+      deepseek-v4-pro:
+        id: deepseek-v4-pro
+        name: DeepSeek v4 Pro
+        contextWindow: 1024000
+        modalities: [text]
+      kimi-k2.6:
+        id: kimi-k2.6
+        name: Kimi K2.6
+        contextWindow: 262144
+        modalities: [text, image]
+      qwen3.5-plus:
+        id: qwen3.5:397b
+        name: Qwen 3.5 Plus
+        contextWindow: 262144
+        modalities: [text, image]
+
+  openai:
+    name: OpenAI Responses
+    baseURL: https://api.openai.com/v1
+    type: openai-responses
+    apiKey: $OPENAI_API_KEY
+    models:
+      gpt-4.1:
+        id: gpt-4.1
+        name: GPT-4.1
+        contextWindow: 1047576
+        modalities: [text, image]
+
+  anthropic:
+    name: Anthropic
+    baseURL: https://api.anthropic.com/v1
+    type: anthropic-compatible
+    apiKey: $ANTHROPIC_API_KEY
+    models:
+      claude-sonnet-4:
+        id: claude-sonnet-4-20250514
+        name: Claude Sonnet 4
+        contextWindow: 200000
+        modalities: [text, image]
+
+  ollama-local:
+    name: Local Ollama
+    baseURL: http://localhost:11434
+    type: ollama-compatible
+    models:
+      llama3.1:
+        id: llama3.1
+        name: Llama 3.1
+        contextWindow: 131072
+        modalities: [text]
